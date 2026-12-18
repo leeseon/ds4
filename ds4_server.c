@@ -592,6 +592,12 @@ static bool responses_live_has_call_id(server *s, const char *id);
 static bool anthropic_live_has_call_id(server *s, const char *id);
 static stop_list live_tool_call_order(server *s, api_style api, const stop_list *ids);
 
+typedef enum {
+    HISTORY_REASONING_UNKNOWN = 0,  /* no earlier assistant turn */
+    HISTORY_REASONING_REPLAYED,     /* some assistant turn carries reasoning */
+    HISTORY_REASONING_OMITTED,      /* assistant turns exist, none carries it */
+} history_reasoning_state;
+
 typedef struct {
     req_kind kind;
     api_style api;
@@ -618,6 +624,10 @@ typedef struct {
     ds4_think_mode think_mode;
     bool has_tools;
     bool prompt_preserves_reasoning;
+    /* Whether earlier assistant turns in this request carried their reasoning
+     * (see chat_history_reasoning_state).  Qwen renders replayed reasoning
+     * verbatim, so it decides which disk key a switch snapshot needs. */
+    history_reasoning_state history_reasoning;
     /* For /v1/responses: emit reasoning_summary_* events / fields only when the
      * client opted in via reasoning.summary. Other APIs leave this false; the
      * field is ignored on those code paths. */
@@ -3041,6 +3051,30 @@ static void append_trimmed_text(buf *out, const char *text) {
     buf_append(out, (const char *)start, (size_t)(end - start));
 }
 
+/* Tell clients that replay hidden reasoning (OpenCode) from clients that drop
+ * it.  A turn whose reasoning was empty looks the same either way; treating an
+ * all-empty history as omitted costs a replaying client at most the turns
+ * before its first non-empty reasoning, and it self-corrects after that. */
+static history_reasoning_state chat_history_reasoning_state(const chat_msgs *msgs) {
+    bool saw_assistant = false;
+    for (int i = 0; msgs && i < msgs->len; i++) {
+        const chat_msg *m = &msgs->v[i];
+        if (strcmp(m->role, "assistant")) continue;
+        saw_assistant = true;
+        if (!text_is_blank(m->reasoning)) return HISTORY_REASONING_REPLAYED;
+        if (m->content && !strncmp(m->content, "<think>", 7)) {
+            const char *close = strstr(m->content + 7, "</think>");
+            if (!close || close > m->content + 7) {
+                const char *p = m->content + 7;
+                const char *end = close ? close : p + strlen(p);
+                for (; p < end; p++)
+                    if (!isspace((unsigned char)*p)) return HISTORY_REASONING_REPLAYED;
+            }
+        }
+    }
+    return saw_assistant ? HISTORY_REASONING_OMITTED : HISTORY_REASONING_UNKNOWN;
+}
+
 static void append_glm_assistant_message_prefix(buf *out,
                                                 const chat_msg *m,
                                                 bool preserve_reasoning) {
@@ -4360,6 +4394,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
+    r->history_reasoning = chat_history_reasoning_state(&msgs);
     render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
@@ -4565,6 +4600,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
+    r->history_reasoning = chat_history_reasoning_state(&msgs);
     render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
@@ -5578,6 +5614,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
+    r->history_reasoning = chat_history_reasoning_state(&msgs);
     responses_prepare_live_continuation(s, r, &msgs);
     render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
@@ -13059,6 +13096,19 @@ static char *build_thinking_visible_text(const request *r,
     return buf_take(&visible);
 }
 
+/* Which disk key a switch snapshot of this turn needs.  The exact token-text
+ * key carries the sampled reasoning; the visible key assumes the client drops
+ * it.  Qwen renders replayed reasoning verbatim, so the request history tells
+ * which one the next request will match.  Other syntaxes keep the renderer's
+ * own rule (DeepSeek keeps reasoning only in tool context). */
+static bool request_prefers_token_text_disk_key(const request *r) {
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
+        if (r->history_reasoning == HISTORY_REASONING_REPLAYED) return true;
+        if (r->history_reasoning == HISTORY_REASONING_OMITTED) return false;
+    }
+    return r->prompt_preserves_reasoning;
+}
+
 static void remember_thinking_checkpoint(server *s, server_slot *slot,
                                          const job *j, const char *ctx,
                                          uint64_t trace_id, const char *content,
@@ -13069,7 +13119,7 @@ static void remember_thinking_checkpoint(server *s, server_slot *slot,
     thinking_live_remember(s, slot, visible, &j->req);
     pthread_mutex_lock(&s->tool_mu);
     slot->thinking_live.token_text_disk_key =
-        j->req.prompt_preserves_reasoning && !visible_continuation;
+        request_prefers_token_text_disk_key(&j->req) && !visible_continuation;
     pthread_mutex_unlock(&s->tool_mu);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: thinking live checkpoint remembered ctx=%s live=%d visible=%zu",
@@ -13110,11 +13160,16 @@ static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *s
                                                        const char *finish,
                                                        bool inside_thinking,
                                                        const char *content,
-                                                       const tool_calls *calls) {
+                                                       const tool_calls *calls,
+                                                       bool visible_continuation) {
     char *visible = build_qwen_tool_turn_visible_text(&j->req, finish,
                                                      inside_thinking, content, calls);
     if (!visible) return false;
     thinking_live_remember(s, slot, visible, &j->req);
+    pthread_mutex_lock(&s->tool_mu);
+    slot->thinking_live.token_text_disk_key =
+        request_prefers_token_text_disk_key(&j->req) && !visible_continuation;
+    pthread_mutex_unlock(&s->tool_mu);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
                ctx, ds4_session_pos(slot->session),
@@ -14753,7 +14808,9 @@ decode_again:
         if (!remember_qwen_tool_turn_visible_checkpoint(
                 s, slot, j, ctx_span, finish, thinking.inside,
                 parsed_content ? parsed_content : "",
-                &parsed_calls))
+                &parsed_calls,
+                thinking_live_continuation ||
+                (disk_cache_ext_flags & KV_EXT_THINKING_VISIBLE)))
         {
             thinking_live_clear(s, slot);
         }
@@ -18881,6 +18938,96 @@ static void test_qwen4_protocol_visible_checkpoints_match_render(void) {
     free(visible);
     request_free(&r);
     chat_msgs_free(&msgs);
+}
+
+static void test_qwen_tool_turn_visible_disk_key_policy(void) {
+    server s = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    server_slot slot = {0};
+    const int ckpt_tok[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    slot.session = ds4_session_new_test_checkpoint(ckpt_tok, 10);
+
+    chat_msgs msgs = {0};
+    chat_msg user = {.role = xstrdup("user"), .content = xstrdup("run it")};
+    chat_msgs_push(&msgs, user);
+
+    job j = {0};
+    request_init(&j.req, REQ_CHAT, 128);
+    j.req.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+    j.req.qwen4_protocol = true;
+    j.req.think_mode = DS4_THINK_HIGH;
+    j.req.prompt_preserves_reasoning = true;
+    j.req.prompt_text = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+
+    tool_calls calls = {0};
+    tool_call tc = {.name = xstrdup("bash"), .arguments = xstrdup("{}")};
+    tool_calls_push(&calls, tc);
+    calls.raw_tool_text = xstrdup("<tool_call>\n<function=bash>\n</function>\n</tool_call>");
+
+    /* Reasoning-preserving tool loop: keep token-text disk key until a turn
+     * actually continues via thinking-visible. */
+    TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+        &s, &slot, &j, "0..10:10", "tool_calls", false, "", &calls, false));
+    TEST_ASSERT(slot.thinking_live.valid);
+    TEST_ASSERT(slot.thinking_live.token_text_disk_key);
+
+    /* Once a request continues via thinking-visible, allow disk eviction to
+     * persist the visible key so reasoning-omitting clients recover too. */
+    TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+        &s, &slot, &j, "0..10:10", "tool_calls", false, "", &calls, true));
+    TEST_ASSERT(slot.thinking_live.valid);
+    TEST_ASSERT(!slot.thinking_live.token_text_disk_key);
+
+    /* A client that drops reasoning keeps the visible disk key even though the
+     * request has tools, so a switched-out session can still be restored. */
+    j.req.history_reasoning = HISTORY_REASONING_OMITTED;
+    TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+        &s, &slot, &j, "0..10:10", "tool_calls", false, "", &calls, false));
+    TEST_ASSERT(!slot.thinking_live.token_text_disk_key);
+
+    /* A client that replays reasoning gets the exact token-text key even
+     * without tool context. */
+    j.req.history_reasoning = HISTORY_REASONING_REPLAYED;
+    j.req.prompt_preserves_reasoning = false;
+    TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+        &s, &slot, &j, "0..10:10", "tool_calls", false, "", &calls, false));
+    TEST_ASSERT(slot.thinking_live.token_text_disk_key);
+
+    visible_live_free(&slot.thinking_live);
+    ds4_session_free_test_checkpoint(slot.session);
+    tool_calls_free(&calls);
+    request_free(&j.req);
+    chat_msgs_free(&msgs);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
+static void test_chat_history_reasoning_state(void) {
+    chat_msgs msgs = {0};
+    chat_msg user = {.role = xstrdup("user"), .content = xstrdup("run it")};
+    chat_msgs_push(&msgs, user);
+    TEST_ASSERT(chat_history_reasoning_state(&msgs) == HISTORY_REASONING_UNKNOWN);
+
+    chat_msg a1 = {.role = xstrdup("assistant"), .content = xstrdup(""),
+                   .reasoning = xstrdup("  \n ")};
+    chat_msgs_push(&msgs, a1);
+    TEST_ASSERT(chat_history_reasoning_state(&msgs) == HISTORY_REASONING_OMITTED);
+
+    chat_msg a2 = {.role = xstrdup("assistant"), .content = xstrdup("done"),
+                   .reasoning = xstrdup("checked the files")};
+    chat_msgs_push(&msgs, a2);
+    TEST_ASSERT(chat_history_reasoning_state(&msgs) == HISTORY_REASONING_REPLAYED);
+    chat_msgs_free(&msgs);
+
+    /* Reasoning inlined in content as <think>...</think> counts as replayed;
+     * an empty inline block does not. */
+    chat_msgs inl = {0};
+    chat_msg e = {.role = xstrdup("assistant"), .content = xstrdup("<think></think>ok")};
+    chat_msgs_push(&inl, e);
+    TEST_ASSERT(chat_history_reasoning_state(&inl) == HISTORY_REASONING_OMITTED);
+    chat_msg f = {.role = xstrdup("assistant"), .content = xstrdup("<think>plan</think>ok")};
+    chat_msgs_push(&inl, f);
+    TEST_ASSERT(chat_history_reasoning_state(&inl) == HISTORY_REASONING_REPLAYED);
+    chat_msgs_free(&inl);
 }
 
 static void test_render_qwen_tool_round_trip(void) {
@@ -23374,6 +23521,8 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
     test_qwen4_protocol_visible_checkpoints_match_render();
+    test_qwen_tool_turn_visible_disk_key_policy();
+    test_chat_history_reasoning_state();
     test_qwen_decode_tracker_markers();
     test_parse_qwen_tool_call_message();
     test_qwen_literal_tool_end_in_argument();
