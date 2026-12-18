@@ -10299,6 +10299,8 @@ struct server {
     pthread_cond_t model_cv;
     bool model_busy;
     bool qwen4_batch_mtp;
+    int think_budget;          /* --think-budget: close reasoning after N tokens; 0 = off */
+    bool think_close_on_eos;   /* --think-close-on-eos: a stop token inside reasoning closes it instead */
     bool model_stopping;
     int decode_pending;
     int active_generations;
@@ -12772,6 +12774,20 @@ static bool continue_after_invalid_dsml(server *s, server_slot *slot,
     return ok;
 }
 
+/* Rank of token among the session's top max_rank next-token candidates, 1-based; 0 if absent. */
+static int server_token_rank_in_top(ds4_session *session, int token, int max_rank) {
+    if (token < 0 || max_rank <= 0 || max_rank > 16) return 0;
+    ds4_token_score top[16];
+    int n = ds4_session_top_logprobs(session, top, max_rank);
+    for (int i = 0; i < n; i++) {
+        if (top[i].id == token) return i + 1;
+    }
+    return 0;
+}
+
+#define SERVER_THINK_SOFT_WINDOW 2048
+#define SERVER_THINK_SOFT_RANK 3
+
 static int server_decode_budget(int requested, int generated, int room) {
     if (requested <= generated || room <= 0) return 0;
     int remaining = requested - generated;
@@ -14146,6 +14162,22 @@ decode_again:
     dsml_tracker.model_syntax = j->req.model_syntax;
 
     const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(s->engine);
+    /* Reasoning close control, off unless --think-budget or --think-close-on-eos.
+     * Long agent turns can end inside <think>: the model samples a stop token
+     * before closing its reasoning, so the reply has no content and no tool
+     * call. With --think-close-on-eos that stop token is replaced by </think>
+     * and decoding continues. With --think-budget N the reasoning is closed the
+     * way ds4-eval closes it: softly once </think> is among the top candidates
+     * in the last SERVER_THINK_SOFT_WINDOW tokens of the budget, and forcibly
+     * at N reasoning tokens. */
+    const bool think_ctl = !j->req.ignore_eos &&
+        ds4_think_mode_enabled(j->req.think_mode) &&
+        (s->think_budget > 0 || s->think_close_on_eos);
+    ds4_tokens think_close_tokens = {0};
+    if (think_ctl) ds4_tokenize_text(s->engine, "</think>", &think_close_tokens);
+    int think_tokens = 0;
+    int forced_close_pos = -1;
+    bool eos_close_pending = false;
     ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
@@ -14167,7 +14199,25 @@ decode_again:
             temperature = 0.0f;
         }
         const int eos_token = ds4_token_eos(s->engine);
-        int token = j->req.ignore_eos ?
+        int forced = -1;
+        const char *close_why = NULL;
+        if (think_ctl && thinking.inside && think_close_tokens.len > 0 && !in_tool_call) {
+            if (forced_close_pos >= 0) {
+                forced = think_close_tokens.v[forced_close_pos++];
+                if (forced_close_pos >= think_close_tokens.len) forced_close_pos = -1;
+            } else if (eos_close_pending) {
+                close_why = "stop token inside reasoning";
+            } else if (s->think_budget > 0 && think_tokens >= s->think_budget) {
+                close_why = "hard budget";
+            } else if (s->think_budget > 0 && think_close_tokens.len == 1 &&
+                       think_tokens >= s->think_budget - SERVER_THINK_SOFT_WINDOW &&
+                       server_token_rank_in_top(slot->session, think_close_tokens.v[0],
+                                                SERVER_THINK_SOFT_RANK) > 0) {
+                close_why = "soft budget";
+            }
+        }
+        int token = forced >= 0 ? forced :
+            j->req.ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session,
                                             j->req.think_mode) :
             ds4_session_sample(slot->session, temperature, top_k,
@@ -14177,7 +14227,24 @@ decode_again:
             snprintf(err, sizeof(err), "failed to select a non-EOS token");
             break;
         }
-        if (ds4_token_is_stop_for_think_mode(s->engine,
+        if (!close_why && forced < 0 && think_ctl && s->think_close_on_eos &&
+            thinking.inside && think_close_tokens.len > 0 && !in_tool_call &&
+            ds4_token_is_stop_for_think_mode(s->engine, token, j->req.think_mode)) {
+            close_why = "stop token inside reasoning";
+        }
+        if (close_why) {
+            token = think_close_tokens.v[0];
+            forced = token;
+            forced_close_pos = think_close_tokens.len > 1 ? 1 : -1;
+            eos_close_pending = false;
+            server_log(DS4_LOG_WARNING,
+                       "ds4-server: chat ctx=%s%s%s closed reasoning (%s) after %d reasoning tokens",
+                       ctx_span, req_flags[0] ? " " : "", req_flags, close_why, think_tokens);
+            trace_event(s, trace_id, "closed reasoning (%s) after %d reasoning tokens",
+                        close_why, think_tokens);
+        }
+        if (forced < 0 &&
+            ds4_token_is_stop_for_think_mode(s->engine,
                                              token,
                                              j->req.think_mode)) {
             finish = "stop";
@@ -14189,7 +14256,7 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!s->batched_mode &&
+        if (forced < 0 && !s->batched_mode &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
@@ -14210,7 +14277,7 @@ decode_again:
                 finish = "error";
                 break;
             }
-        } else if (s->batched_mode && s->qwen4_batch_mtp &&
+        } else if (forced < 0 && s->batched_mode && s->qwen4_batch_mtp &&
                    max_tokens - completion >= 2 && !j->req.ignore_eos &&
                    (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
                    getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
@@ -14245,6 +14312,13 @@ decode_again:
             if (ds4_token_is_stop_for_think_mode(s->engine,
                                                  token,
                                                  j->req.think_mode)) {
+                if (think_ctl && s->think_close_on_eos && thinking.inside &&
+                    think_close_tokens.len > 0 && ti > 0) {
+                    /* A drafted stop token: drop it and the rest of the
+                     * block; the next step forces </think>. */
+                    eos_close_pending = true;
+                    break;
+                }
                 finish = "stop";
                 stop_detail = "stop token";
                 stop_token = token;
@@ -14261,6 +14335,7 @@ decode_again:
             trace_piece(s, trace_id, piece, piece_len);
             buf_append(&text, piece, piece_len);
             const bool was_thinking = thinking.inside;
+            if (was_thinking) think_tokens++;
             if (!dsml_decode_state_is_tool(dsml_tracker.decode))
                 thinking_state_feed(&thinking, piece, piece_len);
             if (j->req.kind == REQ_CHAT && j->req.has_tools) {
@@ -14472,6 +14547,7 @@ decode_again:
         if (stop_decode) break;
     }
     server_generation_leave(s);
+    ds4_tokens_free(&think_close_tokens);
 
     if (job_cancelled(j)) {
         request_live_state_clear(s, slot);
@@ -15649,6 +15725,8 @@ typedef struct {
     bool enable_cors;
     int batched_sessions;
     int mixed_prefill_quantum;
+    int think_budget;
+    bool think_close_on_eos;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -15888,6 +15966,10 @@ static server_config parse_options(int argc, char **argv) {
             c.enable_cors = true;
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--think-budget")) {
+            c.think_budget = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--think-close-on-eos")) {
+            c.think_close_on_eos = true;
         } else if (!strcmp(arg, "--batched-session")) {
             c.batched_sessions = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
@@ -16166,6 +16248,8 @@ int main(int argc, char **argv) {
     s.qwen4_batch_mtp = cfg.engine.backend == DS4_BACKEND_METAL &&
                        ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
+    s.think_budget = cfg.think_budget;
+    s.think_close_on_eos = cfg.think_close_on_eos;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
