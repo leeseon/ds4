@@ -596,6 +596,7 @@ typedef struct {
     req_kind kind;
     api_style api;
     server_model_syntax model_syntax;
+    bool qwen4_protocol;
     ds4_tokens prompt;
     ds4_vision_span *images;
     char (*image_markers)[SERVER_IMAGE_MARKER_BYTES];
@@ -4214,6 +4215,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                                int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_CHAT, def_tokens);
     r->model_syntax = server_model_syntax_for_engine(e);
+    r->qwen4_protocol = ds4_engine_is_qwen4_35b(e);
     const char *p = body;
     bool got_messages = false;
     bool tool_choice_none = false;
@@ -4381,6 +4383,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     request_init(r, REQ_CHAT, def_tokens);
     r->api = API_ANTHROPIC;
     r->model_syntax = server_model_syntax_for_engine(e);
+    r->qwen4_protocol = ds4_engine_is_qwen4_35b(e);
     const char *p = body;
     bool got_messages = false;
     bool tool_choice_none = false;
@@ -5347,6 +5350,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     request_init(r, REQ_CHAT, def_tokens);
     r->api = API_RESPONSES;
     r->model_syntax = server_model_syntax_for_engine(e);
+    r->qwen4_protocol = ds4_engine_is_qwen4_35b(e);
     const char *p = body;
     bool got_input = false;
     bool tool_choice_none = false;
@@ -5635,6 +5639,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
                                      int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_COMPLETION, def_tokens);
     r->model_syntax = server_model_syntax_for_engine(e);
+    r->qwen4_protocol = ds4_engine_is_qwen4_35b(e);
     const char *p = body;
     char *prompt = NULL;
     bool got_thinking = false;
@@ -12885,12 +12890,33 @@ static void send_prefill_failure_response(server *s, const job *j,
     http_error(j->fd, s->enable_cors, 500, err);
 }
 
-/* The bytes render_qwen_chat_prompt_text() appends after this turn's
- * generation prompt, so the live checkpoint and the next prompt agree byte for
- * byte. */
+/* The bytes render_qwen_chat_prompt_text() or render_qwen4_protocol() appends
+ * after this turn's generation prompt, so the live checkpoint and the next
+ * prompt agree byte for byte. */
 static char *build_qwen_assistant_suffix(const request *r, const char *content,
                                          const char *reasoning, bool with_reasoning,
                                          const tool_calls *calls) {
+    if (r && r->qwen4_protocol) {
+        qwen4_prompt p = {0};
+        if (ds4_think_mode_enabled(r->think_mode)) {
+            if (with_reasoning) {
+                buf think = {0};
+                append_trimmed_text(&think, reasoning);
+                qwen4_segment(&p, think.ptr, false);
+                buf_free(&think);
+            }
+            qwen4_segment(&p, "</think>", true);
+        }
+        buf body = {0};
+        append_trimmed_text(&body, content);
+        qwen4_segment(&p, body.ptr, false);
+        buf_free(&body);
+        for (int i = 0; calls && i < calls->len; i++) {
+            qwen4_assistant_call(&p, &calls->v[i]);
+        }
+        qwen4_segment(&p, "<|im_end|>", true);
+        return buf_take(&p.text);
+    }
     buf suffix = {0};
     if (r && ds4_think_mode_enabled(r->think_mode)) {
         if (with_reasoning) append_trimmed_text(&suffix, reasoning);
@@ -12990,6 +13016,17 @@ static char *build_thinking_visible_text(const request *r,
         return buf_take(&visible);
     }
     if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
+        if (r->qwen4_protocol) {
+            const char *gen = "<|im_start|>assistant\n<think>";
+            const size_t gen_len = strlen(gen);
+            if (pt_len < gen_len || memcmp(r->prompt_text + pt_len - gen_len, gen, gen_len) != 0) return NULL;
+            buf visible = {0};
+            buf_append(&visible, r->prompt_text, pt_len);
+            buf_puts(&visible, "</think>");
+            append_trimmed_text(&visible, content ? content : "");
+            buf_puts(&visible, "<|im_end|>\n");
+            return buf_take(&visible);
+        }
         /* the next request renders this turn as an empty think block plus the
          * trimmed content, closed by <|im_end|> */
         const char *gen = "<|im_start|>assistant\n<think>\n";
@@ -18733,6 +18770,119 @@ static void test_qwen_tool_visible_checkpoint_boundary(void) {
     }
 }
 
+static void test_qwen4_protocol_visible_checkpoints_match_render(void) {
+    const char *schema =
+        "{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}}}}";
+    for (int thinking = 0; thinking < 2; thinking++) {
+        for (int with_content = 0; with_content < 2; with_content++) {
+            chat_msgs msgs = {0};
+            chat_msg user = {0};
+            user.role = xstrdup("user");
+            user.content = xstrdup("run it");
+            chat_msgs_push(&msgs, user);
+
+            request r;
+            request_init(&r, REQ_CHAT, 128);
+            r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+            r.qwen4_protocol = true;
+            r.think_mode = thinking ? DS4_THINK_HIGH : DS4_THINK_NONE;
+            r.prompt_text = render_qwen4_protocol(NULL, NULL, &msgs, 0, schema, r.think_mode, false);
+
+            chat_msg assistant = {0};
+            assistant.role = xstrdup("assistant");
+            assistant.content = xstrdup(with_content ? "Running." : "");
+            tool_call call = {0};
+            call.name = xstrdup("bash");
+            call.arguments = xstrdup("{\"command\":\"echo hi\",\"timeout\":10}");
+            tool_calls_push(&assistant.calls, call);
+            assistant.calls.raw_tool_text = xstrdup(
+                "<tool_call>\n<function=bash>\n<parameter=command>\necho hi\n</parameter>\n"
+                "<parameter=timeout>\n10\n</parameter>\n</function>\n</tool_call>");
+
+            char *visible = build_qwen_tool_turn_visible_text(
+                &r, "tool_calls", false, assistant.content, &assistant.calls);
+            TEST_ASSERT(visible != NULL);
+
+            chat_msgs_push(&msgs, assistant);
+            chat_msg tool = {0};
+            tool.role = xstrdup("tool");
+            tool.content = xstrdup("ok");
+            chat_msgs_push(&msgs, tool);
+
+            char *next = render_qwen4_protocol(NULL, NULL, &msgs, 0, schema, r.think_mode, false);
+            TEST_ASSERT(visible && !strncmp(next, visible, strlen(visible)));
+            if (visible && !strncmp(next, visible, strlen(visible))) {
+                const char *tail = next + strlen(visible);
+                const char *boundary = "<|im_end|>\n<|im_start|>tool\n";
+                TEST_ASSERT(!strncmp(tail, boundary, strlen(boundary)));
+            }
+
+            /* Responses visible suffix (without reasoning) and canonical tool
+             * checkpoint suffix (with reasoning) must also match render_qwen4_protocol. */
+            char *resp_suffix = build_responses_visible_assistant_suffix(
+                &r, msgs.v[1].content, "hidden reasoning", &msgs.v[1].calls);
+            buf resp_full = {0};
+            buf_puts(&resp_full, r.prompt_text);
+            buf_puts(&resp_full, resp_suffix ? resp_suffix : "");
+            TEST_ASSERT(!strncmp(next, resp_full.ptr, resp_full.len));
+            buf_free(&resp_full);
+            free(resp_suffix);
+
+            if (thinking) {
+                msgs.v[1].reasoning = xstrdup("hidden reasoning");
+                char *with_reasoning = render_qwen4_protocol(NULL, NULL, &msgs, 0, schema, r.think_mode, false);
+                TEST_ASSERT(visible && strncmp(with_reasoning, visible, strlen(visible)) != 0);
+                char *canon_suffix = build_tool_checkpoint_suffix(
+                    &r, msgs.v[1].content, "hidden reasoning", &msgs.v[1].calls);
+                buf canon_full = {0};
+                buf_puts(&canon_full, r.prompt_text);
+                buf_puts(&canon_full, canon_suffix ? canon_suffix : "");
+                TEST_ASSERT(!strncmp(with_reasoning, canon_full.ptr, canon_full.len));
+                buf_free(&canon_full);
+                free(canon_suffix);
+                free(with_reasoning);
+            }
+
+            free(next);
+            free(visible);
+            request_free(&r);
+            chat_msgs_free(&msgs);
+        }
+    }
+
+    /* Tool-less thinking answer: build_thinking_visible_text must match Qwen4-35B render. */
+    chat_msgs msgs = {0};
+    chat_msg user1 = {.role = xstrdup("user"), .content = xstrdup("What is 2+2?")};
+    chat_msgs_push(&msgs, user1);
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+    r.qwen4_protocol = true;
+    r.think_mode = DS4_THINK_HIGH;
+    r.prompt_text = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+    char *visible = build_thinking_visible_text(&r, "The answer is 4.\n");
+    TEST_ASSERT(visible != NULL);
+
+    chat_msg asst = {.role = xstrdup("assistant"), .content = xstrdup("The answer is 4.")};
+    chat_msg user2 = {.role = xstrdup("user"), .content = xstrdup("Thanks!")};
+    chat_msgs_push(&msgs, asst);
+    chat_msgs_push(&msgs, user2);
+    char *future = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+    TEST_ASSERT(visible && strlen(future) > strlen(visible));
+    TEST_ASSERT(visible && !memcmp(future, visible, strlen(visible)));
+    TEST_ASSERT(visible && !strncmp(future + strlen(visible), "<|im_start|>user\n", 17));
+    free(future);
+
+    msgs.v[1].reasoning = xstrdup("2 plus 2 is 4.");
+    future = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+    TEST_ASSERT(visible && strncmp(future, visible, strlen(visible)) != 0);
+    free(future);
+    free(visible);
+    request_free(&r);
+    chat_msgs_free(&msgs);
+}
+
 static void test_render_qwen_tool_round_trip(void) {
     chat_msgs msgs = {0};
     chat_msg user = {0};
@@ -23223,6 +23373,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
+    test_qwen4_protocol_visible_checkpoints_match_render();
     test_qwen_decode_tracker_markers();
     test_parse_qwen_tool_call_message();
     test_qwen_literal_tool_end_in_argument();
