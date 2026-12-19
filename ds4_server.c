@@ -10301,6 +10301,7 @@ struct server {
     bool qwen4_batch_mtp;
     int think_budget;          /* --think-budget: close reasoning after N tokens; 0 = off */
     bool think_close_on_eos;   /* --think-close-on-eos: a stop token inside reasoning closes it instead */
+    bool think_ban_eos;        /* --think-ban-eos: stop tokens are excluded while reasoning */
     bool model_stopping;
     int decode_pending;
     int active_generations;
@@ -14172,12 +14173,13 @@ decode_again:
      * at N reasoning tokens. */
     const bool think_ctl = !j->req.ignore_eos &&
         ds4_think_mode_enabled(j->req.think_mode) &&
-        (s->think_budget > 0 || s->think_close_on_eos);
+        (s->think_budget > 0 || s->think_close_on_eos || s->think_ban_eos);
     ds4_tokens think_close_tokens = {0};
     if (think_ctl) ds4_tokenize_text(s->engine, "</think>", &think_close_tokens);
     int think_tokens = 0;
     int forced_close_pos = -1;
     bool eos_close_pending = false;
+    int eos_banned = 0;
     ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
@@ -14226,6 +14228,26 @@ decode_again:
             finish = "error";
             snprintf(err, sizeof(err), "failed to select a non-EOS token");
             break;
+        }
+        if (!close_why && forced < 0 && think_ctl && s->think_ban_eos &&
+            thinking.inside && !in_tool_call &&
+            ds4_token_is_stop_for_think_mode(s->engine, token, j->req.think_mode)) {
+            /* --think-ban-eos: reasoning may not end the turn; draw again
+             * without the stop tokens and keep thinking. */
+            token = ds4_session_sample_ignoring_eos(slot->session, j->req.think_mode,
+                                                    temperature, top_k, top_p, min_p, &rng);
+            if (token < 0) {
+                finish = "error";
+                snprintf(err, sizeof(err), "failed to select a non-EOS token");
+                break;
+            }
+            if (eos_banned++ < 3 || eos_banned % 100 == 0) {
+                server_log(DS4_LOG_WARNING,
+                           "ds4-server: chat ctx=%s%s%s banned stop token inside reasoning (#%d) after %d reasoning tokens",
+                           ctx_span, req_flags[0] ? " " : "", req_flags, eos_banned, think_tokens);
+                trace_event(s, trace_id, "banned stop token inside reasoning (#%d) after %d reasoning tokens",
+                            eos_banned, think_tokens);
+            }
         }
         if (!close_why && forced < 0 && think_ctl && s->think_close_on_eos &&
             thinking.inside && think_close_tokens.len > 0 && !in_tool_call &&
@@ -14312,6 +14334,13 @@ decode_again:
             if (ds4_token_is_stop_for_think_mode(s->engine,
                                                  token,
                                                  j->req.think_mode)) {
+                if (think_ctl && s->think_ban_eos && thinking.inside && ti > 0) {
+                    /* A drafted stop token: keep the block before it and
+                     * restore the logits there; the next step samples again
+                     * and the ban applies. */
+                    resample = true;
+                    break;
+                }
                 if (think_ctl && s->think_close_on_eos && thinking.inside &&
                     think_close_tokens.len > 0 && ti > 0) {
                     /* A drafted stop token: drop it and the rest of the
@@ -15727,6 +15756,7 @@ typedef struct {
     int mixed_prefill_quantum;
     int think_budget;
     bool think_close_on_eos;
+    bool think_ban_eos;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -15970,6 +16000,8 @@ static server_config parse_options(int argc, char **argv) {
             c.think_budget = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--think-close-on-eos")) {
             c.think_close_on_eos = true;
+        } else if (!strcmp(arg, "--think-ban-eos")) {
+            c.think_ban_eos = true;
         } else if (!strcmp(arg, "--batched-session")) {
             c.batched_sessions = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
@@ -16250,6 +16282,7 @@ int main(int argc, char **argv) {
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.think_budget = cfg.think_budget;
     s.think_close_on_eos = cfg.think_close_on_eos;
+    s.think_ban_eos = cfg.think_ban_eos;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;

@@ -86172,6 +86172,27 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
                               top_p, min_p, rng, s->sample_probs);
 }
 
+int ds4_session_sample_ignoring_eos(ds4_session *s, ds4_think_mode think_mode,
+                                    float temperature, int top_k, float top_p,
+                                    float min_p, uint64_t *rng) {
+    if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    /* Rare path (a stop token was just drawn), so a private copy is fine:
+     * masking the stop tokens and sampling again is the same distribution as
+     * rejecting stop tokens until a non-stop one is drawn. */
+    const float *logits = session_sampling_logits(s, s->logits, NULL, 0);
+    float *masked = malloc((size_t)DS4_N_VOCAB * sizeof(float));
+    if (!masked) return -1;
+    memcpy(masked, logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
+        if (ds4_token_is_stop_for_think_mode(s->engine, (int)i, think_mode))
+            masked[i] = DS4_NEG_INF;
+    }
+    int token = sample_top_p_min_p(masked, DS4_N_VOCAB, temperature, top_k,
+                                   top_p, min_p, rng, s->sample_probs);
+    free(masked);
+    return token;
+}
+
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
     if (!s || !out || k <= 0) return 0;
     if (k > (int)DS4_N_VOCAB) k = (int)DS4_N_VOCAB;
