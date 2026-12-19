@@ -756,8 +756,15 @@ int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
     const int step = kv_cache_continued_step(kc);
     if (step <= 0) return 0;
     if (live_tokens < kc->opt.min_tokens) return 0;
-    if (live_tokens % step != 0) return 0;
     if (live_tokens <= kc->continued_last_store_tokens) return 0;
+    /* Trigger on the first completed prefill chunk or decode boundary that
+     * reaches or crosses the next step multiple, instead of requiring exact
+     * divisibility (which skips intermediate boundaries when the backend chunk
+     * size, e.g. 8192, does not divide the step, e.g. 10240). */
+    const int last = kc->continued_last_store_tokens > 0
+        ? kc->continued_last_store_tokens : 0;
+    const int64_t next = ((int64_t)last / step + 1) * step;
+    if ((int64_t)live_tokens < next) return 0;
     return live_tokens;
 }
 

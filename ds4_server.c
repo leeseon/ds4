@@ -13824,6 +13824,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                         &disk_cache_ext_flags);
         if (disk_cached > 0) {
             cached = disk_cached;
+            slot->continued_last_store_tokens = disk_cached;
             cache_source = "disk-text";
             prompt_for_sync = &effective_prompt;
         }
@@ -22158,6 +22159,27 @@ static void test_kv_cache_continued_uses_aligned_frontiers(void) {
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 30000) == 30000);
 }
 
+static void test_kv_cache_continued_crosses_boundary_with_chunk_offset(void) {
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.opt = kv_cache_default_options();
+
+    /* 8192-token prefill chunks starting from 92160 must fire on the first
+     * chunk crossing 102400 (108544), not skip 40960 tokens until 133120. */
+    kc.continued_last_store_tokens = 92160;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 100352) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 108544) == 108544);
+
+    kc.continued_last_store_tokens = 108544;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 116736) == 116736);
+
+    /* Arbitrary resumed offsets (e.g. an evicted snapshot at 10785) still
+     * schedule continued checkpoints once they cross the next 10240 boundary. */
+    kc.continued_last_store_tokens = 10785;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 18977) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 27169) == 27169);
+}
+
 static void test_kv_cache_cold_store_suppresses_duplicate_continued_boundary(void) {
     kv_disk_cache kc = {0};
     kc.enabled = true;
@@ -23699,6 +23721,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_chat_anchor_uses_last_user_before_assistant();
     test_kv_cache_chat_anchor_ignores_multiturn_tail();
     test_kv_cache_continued_uses_aligned_frontiers();
+    test_kv_cache_continued_crosses_boundary_with_chunk_offset();
     test_kv_cache_cold_store_suppresses_duplicate_continued_boundary();
     test_kv_cache_file_size_must_fit_budget();
     test_sha1_bytes_hex_matches_known_vector();
